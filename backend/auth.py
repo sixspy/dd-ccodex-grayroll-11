@@ -35,9 +35,16 @@ def login(body: LoginIn):
         "username": body.username,
         "role": u["role"],
         "display": u["display"],
+        "session_id": token[:16],
         "exp": time.time() + 12 * 3600,
     }
-    return {"token": token, "username": body.username, "role": u["role"], "display": u["display"]}
+    return {
+        "token": token,
+        "username": body.username,
+        "role": u["role"],
+        "display": u["display"],
+        "session_id": token[:16],
+    }
 
 
 def current_user(authorization: str | None) -> dict[str, Any]:

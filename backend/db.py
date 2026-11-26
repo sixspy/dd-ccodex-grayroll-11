@@ -67,8 +67,26 @@ CREATE TABLE IF NOT EXISTS flag_rules(
   cohort_id INTEGER REFERENCES cohorts(id),
   version INTEGER NOT NULL DEFAULT 1,
   official INTEGER NOT NULL DEFAULT 1,
+  fingerprint TEXT,
+  restored_from_version INTEGER,
   updated_at REAL NOT NULL,
   UNIQUE(flag_id, env_id, official)
+);
+CREATE TABLE IF NOT EXISTS rule_versions(
+  id INTEGER PRIMARY KEY,
+  flag_id INTEGER NOT NULL REFERENCES flags(id),
+  env_id INTEGER NOT NULL REFERENCES environments(id),
+  version INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  percent INTEGER NOT NULL DEFAULT 0,
+  cohort_id INTEGER REFERENCES cohorts(id),
+  fingerprint TEXT NOT NULL,
+  source TEXT NOT NULL,
+  restored_from_version INTEGER,
+  created_at REAL NOT NULL,
+  created_by TEXT NOT NULL,
+  session_id TEXT,
+  UNIQUE(flag_id, env_id, version)
 );
 CREATE TABLE IF NOT EXISTS rule_shadows(
   id INTEGER PRIMARY KEY,
@@ -161,6 +179,8 @@ CREATE TABLE IF NOT EXISTS contention_marks(
   lock_key TEXT NOT NULL,
   loser TEXT NOT NULL,
   winner TEXT NOT NULL,
+  loser_session TEXT,
+  winner_session TEXT,
   created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS rollout_schedules(
@@ -183,6 +203,67 @@ CREATE TABLE IF NOT EXISTS experiment_bridge_stub(
   note TEXT NOT NULL DEFAULT '实验平台桥接空桩未接通'
 );
 """
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """旧库补列，并从现存正式规则回填版本快照（标记为 seed 发布，可作回放来源）。"""
+    rule_cols = _columns(conn, "flag_rules")
+    if "fingerprint" not in rule_cols:
+        conn.execute("ALTER TABLE flag_rules ADD COLUMN fingerprint TEXT")
+    if "restored_from_version" not in rule_cols:
+        conn.execute("ALTER TABLE flag_rules ADD COLUMN restored_from_version INTEGER")
+    mark_cols = _columns(conn, "contention_marks")
+    if "loser_session" not in mark_cols:
+        conn.execute("ALTER TABLE contention_marks ADD COLUMN loser_session TEXT")
+    if "winner_session" not in mark_cols:
+        conn.execute("ALTER TABLE contention_marks ADD COLUMN winner_session TEXT")
+
+    from versioning import SOURCE_KILL, SOURCE_PUBLISH, SOURCE_RESTORE, SOURCE_SEED, content_fingerprint
+
+    for r in conn.execute(
+        "SELECT * FROM flag_rules WHERE official=1 AND (fingerprint IS NULL OR fingerprint='')"
+    ).fetchall():
+        fp = content_fingerprint(r["flag_id"], r["env_id"], r["kind"], r["percent"], r["cohort_id"])
+        conn.execute("UPDATE flag_rules SET fingerprint=? WHERE id=?", (fp, r["id"]))
+    for r in conn.execute(
+        "SELECT r.*, rel.published_by, rel.summary, f.status AS flag_status FROM flag_rules r "
+        "JOIN flags f ON f.id=r.flag_id "
+        "LEFT JOIN releases rel ON rel.flag_id=r.flag_id AND rel.env_id=r.env_id AND rel.version=r.version "
+        "WHERE r.official=1"
+    ).fetchall():
+        if conn.execute(
+            "SELECT 1 FROM rule_versions WHERE flag_id=? AND env_id=? AND version=?",
+            (r["flag_id"], r["env_id"], r["version"]),
+        ).fetchone():
+            continue
+        if r["summary"] is not None:
+            source = SOURCE_RESTORE if str(r["summary"]).startswith("恢复：") else SOURCE_PUBLISH
+        elif r["flag_status"] == "killed" and int(r["percent"]) == 0:
+            source = SOURCE_KILL
+        else:
+            source = SOURCE_SEED
+        conn.execute(
+            "INSERT INTO rule_versions(flag_id, env_id, version, kind, percent, cohort_id, fingerprint, "
+            "source, restored_from_version, created_at, created_by, session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                r["flag_id"],
+                r["env_id"],
+                r["version"],
+                r["kind"],
+                r["percent"],
+                r["cohort_id"],
+                r["fingerprint"],
+                source,
+                None,
+                r["updated_at"],
+                r["published_by"] or "seed",
+                None,
+            ),
+        )
 
 
 def _load(name: str):
@@ -283,4 +364,5 @@ def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
         seed(conn)
+        _migrate(conn)
         conn.commit()

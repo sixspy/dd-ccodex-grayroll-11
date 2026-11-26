@@ -12,6 +12,7 @@ from db import connect
 from locks import acquire, release
 from policies import assert_flag_publishable, assert_not_killed_or_allow_kill, describe_path
 from validators import require_int, require_percent, require_rule_kind, require_str
+from versioning import SOURCE_PUBLISH, SOURCE_PUBLISH_PROMOTE, write_official_version
 
 router = APIRouter(prefix="/api/releases", tags=["releases"])
 
@@ -59,7 +60,7 @@ def publish(body: PublishIn, authorization: str | None = Header(default=None)):
     summary = require_str(body.summary, "发布说明", 4)
     key = f"flag-release:{fid}:{eid}"
     with connect() as conn:
-        acquire(conn, key, user["username"])
+        acquire(conn, key, user["username"], user["session_id"])
         try:
             fl = conn.execute("SELECT * FROM flags WHERE id=?", (fid,)).fetchone()
             if not fl:
@@ -85,16 +86,16 @@ def publish(body: PublishIn, authorization: str | None = Header(default=None)):
                 conn.commit()
                 return {"mode": "shadow", "id": sid, "path": describe_path("release", True)}
 
-            old = conn.execute(
-                "SELECT * FROM flag_rules WHERE flag_id=? AND env_id=? AND official=1", (fid, eid)
-            ).fetchone()
-            ver = (old["version"] + 1) if old else 1
-            if old:
-                conn.execute("DELETE FROM flag_rules WHERE id=?", (old["id"],))
-            conn.execute(
-                "INSERT INTO flag_rules(flag_id, env_id, kind, percent, cohort_id, version, official, updated_at) "
-                "VALUES(?,?,?,?,?,?,1,?)",
-                (fid, eid, kind, pct, body.cohort_id, ver, now),
+            ver, fp = write_official_version(
+                conn,
+                flag_id=fid,
+                env_id=eid,
+                kind=kind,
+                percent=pct,
+                cohort_id=body.cohort_id,
+                source=SOURCE_PUBLISH,
+                actor=user["username"],
+                session_id=user["session_id"],
             )
             cur = conn.execute(
                 "INSERT INTO releases(flag_id, env_id, version, summary, status, official, published_at, published_by) "
@@ -104,12 +105,18 @@ def publish(body: PublishIn, authorization: str | None = Header(default=None)):
             rid = cur.lastrowid
             if fl["status"] in ("draft", "killed"):
                 conn.execute("UPDATE flags SET status='active' WHERE id=?", (fid,))
-            write_audit(conn, user["username"], "publish", "release", rid, describe_path("release", False))
+            write_audit(conn, user["username"], "publish", "release", rid, f"{describe_path('release', False)} fingerprint={fp}")
             write_history(conn, user["username"], "publish", f"v{ver} {summary}", flag_id=fid, env_id=eid)
             conn.commit()
-            return {"mode": "official", "id": rid, "version": ver, "path": describe_path("release", False)}
+            return {
+                "mode": "official",
+                "id": rid,
+                "version": ver,
+                "snapshot_fingerprint": fp,
+                "path": describe_path("release", False),
+            }
         finally:
-            release(conn, key, user["username"])
+            release(conn, key, user["username"], user["session_id"])
             conn.commit()
 
 
@@ -123,22 +130,22 @@ def promote_release_shadow(shadow_id: int, authorization: str | None = Header(de
             raise HTTPException(400, detail="影子发布不可升正")
         fid, eid = sh["flag_id"], sh["env_id"]
         key = f"flag-release:{fid}:{eid}"
-        acquire(conn, key, user["username"])
+        acquire(conn, key, user["username"], user["session_id"])
         try:
             fl = conn.execute("SELECT * FROM flags WHERE id=?", (fid,)).fetchone()
             assert_flag_publishable(fl["status"])
             assert_not_killed_or_allow_kill(fl["status"])
             now = time.time()
-            old = conn.execute(
-                "SELECT * FROM flag_rules WHERE flag_id=? AND env_id=? AND official=1", (fid, eid)
-            ).fetchone()
-            ver = (old["version"] + 1) if old else 1
-            if old:
-                conn.execute("DELETE FROM flag_rules WHERE id=?", (old["id"],))
-            conn.execute(
-                "INSERT INTO flag_rules(flag_id, env_id, kind, percent, cohort_id, version, official, updated_at) "
-                "VALUES(?,?,?,?,?,?,1,?)",
-                (fid, eid, sh["kind"], sh["percent"], sh["cohort_id"], ver, now),
+            ver, fp = write_official_version(
+                conn,
+                flag_id=fid,
+                env_id=eid,
+                kind=sh["kind"],
+                percent=int(sh["percent"]),
+                cohort_id=sh["cohort_id"],
+                source=SOURCE_PUBLISH_PROMOTE,
+                actor=user["username"],
+                session_id=user["session_id"],
             )
             cur = conn.execute(
                 "INSERT INTO releases(flag_id, env_id, version, summary, status, official, published_at, published_by) "
@@ -150,9 +157,9 @@ def promote_release_shadow(shadow_id: int, authorization: str | None = Header(de
             if fl["status"] in ("draft", "killed"):
                 conn.execute("UPDATE flags SET status='active' WHERE id=?", (fid,))
             write_history(conn, user["username"], "release_promote", f"影子升正 v{ver}", flag_id=fid, env_id=eid)
-            write_audit(conn, user["username"], "release_promote", "release", rid, f"from_shadow={shadow_id}")
+            write_audit(conn, user["username"], "release_promote", "release", rid, f"from_shadow={shadow_id} fingerprint={fp}")
             conn.commit()
-            return {"id": rid, "version": ver, "mode": "official"}
+            return {"id": rid, "version": ver, "mode": "official", "snapshot_fingerprint": fp}
         finally:
-            release(conn, key, user["username"])
+            release(conn, key, user["username"], user["session_id"])
             conn.commit()

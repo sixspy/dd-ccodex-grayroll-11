@@ -83,6 +83,13 @@ def evaluate(body: EvalIn, authorization: str | None = Header(default=None)):
                 ).fetchone()
             )
         enabled = combine_rule(rule["kind"], percent_hit, cohort_hit)
+        from versioning import get_snapshot
+
+        snap = (
+            get_snapshot(conn, fl["id"], env["id"], rule["restored_from_version"])
+            if rule["restored_from_version"] is not None
+            else None
+        )
         return {
             "enabled": enabled,
             "reason": "rule",
@@ -91,6 +98,10 @@ def evaluate(body: EvalIn, authorization: str | None = Header(default=None)):
             "percent_hit": percent_hit,
             "cohort_hit": cohort_hit,
             "version": rule["version"],
+            "restored_from_version": rule["restored_from_version"],
+            "rule_fingerprint": rule["fingerprint"],
+            "snapshot_fingerprint": snap["fingerprint"] if snap else None,
+            "snapshot_match": bool(snap and snap["fingerprint"] == rule["fingerprint"]),
             "flag_key": flag_key,
             "env_code": env_code,
             "subject_key": subject,

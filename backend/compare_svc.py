@@ -6,6 +6,7 @@ from fastapi import APIRouter, Header, HTTPException
 from auth import current_user
 from db import connect
 from validators import require_int
+from versioning import alignment_for_rule
 
 router = APIRouter(prefix="/api/compare", tags=["compare"])
 
@@ -51,6 +52,15 @@ def compare_flag_env(flag_id: int, env_id: int, authorization: str | None = Head
                 (fid, eid),
             ).fetchall()
         ]
+        version_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT version, kind, percent, cohort_id, fingerprint, source, restored_from_version, created_at, created_by "
+                "FROM rule_versions WHERE flag_id=? AND env_id=? ORDER BY version DESC",
+                (fid, eid),
+            ).fetchall()
+        ]
+        alignment = alignment_for_rule(conn, fid, eid, official)
     diffs = []
     if official and release_shadows:
         sh = release_shadows[0]
@@ -65,6 +75,8 @@ def compare_flag_env(flag_id: int, env_id: int, authorization: str | None = Head
         "open_release_shadows": release_shadows,
         "open_kill_shadows": kill_shadows,
         "recent_releases": recent_releases,
+        "version_snapshots": version_rows,
+        "history_alignment": alignment,
         "diffs": diffs,
         "has_pending_shadow": bool(rule_shadows or release_shadows or kill_shadows),
     }

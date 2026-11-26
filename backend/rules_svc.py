@@ -12,6 +12,7 @@ from db import connect
 from locks import acquire, release
 from policies import assert_flag_publishable, assert_not_killed_or_allow_kill, describe_path
 from validators import require_int, require_percent, require_rule_kind
+from versioning import SOURCE_RULE_PROMOTE, write_official_version
 
 router = APIRouter(prefix="/api/rules", tags=["rules"])
 
@@ -61,7 +62,7 @@ def shadow_bind(body: ShadowBindIn, authorization: str | None = Header(default=N
     pct = require_percent(body.percent)
     key = f"flag-rule:{fid}:{eid}"
     with connect() as conn:
-        acquire(conn, key, user["username"])
+        acquire(conn, key, user["username"], user["session_id"])
         try:
             fl = conn.execute("SELECT * FROM flags WHERE id=?", (fid,)).fetchone()
             if not fl:
@@ -86,7 +87,7 @@ def shadow_bind(body: ShadowBindIn, authorization: str | None = Header(default=N
             conn.commit()
             return {"mode": "shadow", "id": sid, "path": describe_path("cohort_bind", True)}
         finally:
-            release(conn, key, user["username"])
+            release(conn, key, user["username"], user["session_id"])
             conn.commit()
 
 
@@ -100,28 +101,30 @@ def promote_rule_shadow(shadow_id: int, authorization: str | None = Header(defau
             raise HTTPException(400, detail="影子绑定不可升正")
         fid, eid = sh["flag_id"], sh["env_id"]
         key = f"flag-rule:{fid}:{eid}"
-        acquire(conn, key, user["username"])
+        acquire(conn, key, user["username"], user["session_id"])
         try:
             now = time.time()
-            old = conn.execute(
-                "SELECT * FROM flag_rules WHERE flag_id=? AND env_id=? AND official=1", (fid, eid)
-            ).fetchone()
-            ver = (old["version"] + 1) if old else 1
-            if old:
-                conn.execute("DELETE FROM flag_rules WHERE id=?", (old["id"],))
-            cur = conn.execute(
-                "INSERT INTO flag_rules(flag_id, env_id, kind, percent, cohort_id, version, official, updated_at) "
-                "VALUES(?,?,?,?,?,?,1,?)",
-                (fid, eid, sh["kind"], sh["percent"], sh["cohort_id"], ver, now),
+            ver, fp = write_official_version(
+                conn,
+                flag_id=fid,
+                env_id=eid,
+                kind=sh["kind"],
+                percent=int(sh["percent"]),
+                cohort_id=sh["cohort_id"],
+                source=SOURCE_RULE_PROMOTE,
+                actor=user["username"],
+                session_id=user["session_id"],
             )
-            rid = cur.lastrowid
+            rid = conn.execute(
+                "SELECT id FROM flag_rules WHERE flag_id=? AND env_id=? AND official=1", (fid, eid)
+            ).fetchone()["id"]
             conn.execute("UPDATE rule_shadows SET status='promoted' WHERE id=?", (shadow_id,))
             if conn.execute("SELECT status FROM flags WHERE id=?", (fid,)).fetchone()["status"] == "draft":
                 conn.execute("UPDATE flags SET status='active' WHERE id=?", (fid,))
             write_history(conn, user["username"], "rule_promote", f"影子规则升正 v{ver}", flag_id=fid, env_id=eid)
-            write_audit(conn, user["username"], "rule_promote", "flag_rule", rid, f"from_shadow={shadow_id}")
+            write_audit(conn, user["username"], "rule_promote", "flag_rule", rid, f"from_shadow={shadow_id} fingerprint={fp}")
             conn.commit()
-            return {"id": rid, "version": ver, "mode": "official"}
+            return {"id": rid, "version": ver, "mode": "official", "snapshot_fingerprint": fp}
         finally:
-            release(conn, key, user["username"])
+            release(conn, key, user["username"], user["session_id"])
             conn.commit()

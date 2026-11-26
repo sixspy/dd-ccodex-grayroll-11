@@ -10,6 +10,7 @@ from audit_svc import write_audit, write_history
 from auth import current_user, require_writer
 from db import connect
 from validators import require_int, require_percent, require_str
+from versioning import SOURCE_SCHEDULE, write_official_version
 
 router = APIRouter(prefix="/api/schedules", tags=["schedules"])
 
@@ -113,16 +114,16 @@ def apply_next(schedule_id: int, authorization: str | None = Header(default=None
         pct = require_percent(step.get("percent", 0))
         fid, eid = row["flag_id"], row["env_id"]
         now = time.time()
-        old = conn.execute(
-            "SELECT * FROM flag_rules WHERE flag_id=? AND env_id=? AND official=1", (fid, eid)
-        ).fetchone()
-        ver = (old["version"] + 1) if old else 1
-        if old:
-            conn.execute("DELETE FROM flag_rules WHERE id=?", (old["id"],))
-        conn.execute(
-            "INSERT INTO flag_rules(flag_id, env_id, kind, percent, cohort_id, version, official, updated_at) "
-            "VALUES(?,?,?,?,NULL,?,1,?)",
-            (fid, eid, "percent", pct, ver, now),
+        ver, fp = write_official_version(
+            conn,
+            flag_id=fid,
+            env_id=eid,
+            kind="percent",
+            percent=pct,
+            cohort_id=None,
+            source=SOURCE_SCHEDULE,
+            actor=user["username"],
+            session_id=user["session_id"],
         )
         conn.execute(
             "UPDATE flags SET status='active' WHERE id=? AND status IN ('draft','killed','active')",
@@ -142,6 +143,13 @@ def apply_next(schedule_id: int, authorization: str | None = Header(default=None
             flag_id=fid,
             env_id=eid,
         )
-        write_audit(conn, user["username"], "schedule_step", "schedule", schedule_id, f"percent={pct}")
+        write_audit(conn, user["username"], "schedule_step", "schedule", schedule_id, f"percent={pct} fingerprint={fp}")
         conn.commit()
-    return {"id": schedule_id, "applied_percent": pct, "status": status, "cursor_step": new_idx}
+    return {
+        "id": schedule_id,
+        "applied_percent": pct,
+        "status": status,
+        "cursor_step": new_idx,
+        "version": ver,
+        "snapshot_fingerprint": fp,
+    }
